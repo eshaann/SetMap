@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+.pytest_cache/
+models/
+demo*.wav
+demo*.mp3
+demo*.mp4

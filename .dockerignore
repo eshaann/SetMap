@@ -1,0 +1,9 @@
+**
+!Dockerfile
+!app.py
+!requirements.txt
+!requirements-ai.txt
+!setmap/
+!setmap/*.py
+!scripts/
+!scripts/*.py
