@@ -3,7 +3,11 @@
 !app.py
 !requirements.txt
 !requirements-ai.txt
+!requirements-recognition.txt
 !setmap/
 !setmap/*.py
 !scripts/
 !scripts/*.py
+
+!.streamlit/
+!.streamlit/config.toml

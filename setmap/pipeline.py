@@ -6,18 +6,33 @@ import io
 import json
 import math
 from collections.abc import Callable
-from dataclasses import asdict, fields
+from dataclasses import asdict, fields, replace
 from pathlib import Path
 
+import librosa
 import numpy as np
 import soundfile as sf
 
 from setmap import ai_model
-from setmap.audio import InvalidAudioError, decode_audio, make_windows, probe_duration
-from setmap.features import extract_dsp_features
+from setmap.audio import decode_audio, make_windows, probe_duration
+from setmap.energy import normalize_energy
+from setmap.key_analysis import measure_key, stabilize_keys
+from setmap.tempo import measure_tempo, stabilize_tempo
 from setmap.schema import AnalysisResult, WindowConfig, WindowFeatures
 
-PIPELINE_VERSION = "1"
+PIPELINE_VERSION = "2"
+_FEATURE_SETTINGS = {
+    "bpm": ("bpm_window_seconds", "bpm_hop_seconds"),
+    "key": ("key_window_seconds", "key_hop_seconds"),
+    "energy": ("energy_window_seconds", "energy_hop_seconds"),
+    "danceability": ("ai_window_seconds", "ai_hop_seconds"),
+}
+_LEGACY_FIELDS = {
+    "bpm": ("bpm", "raw_bpm", "bpm_confidence", "bpm_status"),
+    "key": ("key", "camelot", "raw_key", "raw_camelot", "key_confidence", "key_status"),
+    "energy": ("energy", "smoothed_energy", "raw_rms", "onset_strength"),
+}
+_ONSET_HOP = 512
 
 
 class AnalysisError(ValueError):
@@ -31,10 +46,13 @@ def _validate_config(config: WindowConfig) -> None:
             raise AnalysisError(f"{field.name} must be positive and finite.")
     if not isinstance(config.sample_rate, int):
         raise AnalysisError("The sample rate must be an integer.")
-    if not config.min_window_seconds <= config.window_seconds <= config.max_duration_seconds:
-        raise AnalysisError("The minimum, window, and analysis durations must be in increasing order.")
-    if config.hop_seconds > config.window_seconds:
-        raise AnalysisError("The hop cannot exceed the window duration.")
+    if config.max_duration_seconds < config.min_window_seconds:
+        raise AnalysisError("The analysis duration cannot be shorter than the minimum clip length.")
+    for window_field, hop_field in (("window_seconds", "hop_seconds"), *_FEATURE_SETTINGS.values()):
+        window = getattr(config, window_field)
+        hop = getattr(config, hop_field)
+        if window < config.min_window_seconds or not 0 < round(hop * config.sample_rate) <= round(window * config.sample_rate):
+            raise AnalysisError(f"Invalid duration or hop for {window_field}.")
     if config.tempo_min_bpm >= config.tempo_max_bpm:
         raise AnalysisError("The minimum BPM must be below the maximum BPM.")
 
@@ -44,32 +62,67 @@ def analysis_cache_key(content_hash: str, config: WindowConfig, model_id: str | 
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
-def _relative_energy(records: list[WindowFeatures]) -> None:
-    rms = np.array([record.raw_rms or 0.0 for record in records])
-    onset = np.array([record.onset_strength or 0.0 for record in records])
-    proxies = []
-    for values, weight in ((rms, 0.8), (onset, 0.2)):
-        low, high = np.percentile(values, [5, 95])
-        if high - low > 1e-9:
-            proxies.append((np.clip((values - low) / (high - low), 0, 1), weight))
-    for index, record in enumerate(records):
-        record.energy = float(sum(values[index] * weight for values, weight in proxies)
-                              / sum(weight for _, weight in proxies)) if proxies else 0.0
+def _measure(feature: str, samples: np.ndarray, config: WindowConfig) -> dict:
+    sr = config.sample_rate
+    if feature == "key":
+        return measure_key(samples, sr)
+    rms = float(np.sqrt(np.dot(samples, samples) / len(samples)))
+    has_signal = rms >= 1e-5 and len(samples) >= 2048
+    if feature == "danceability":
+        return {"raw_rms": rms}
+    onset = librosa.onset.onset_strength(y=samples, sr=sr, hop_length=_ONSET_HOP) if has_signal else np.empty(0)
+    if feature == "bpm":
+        return measure_tempo(onset, sr, _ONSET_HOP, config.tempo_min_bpm, config.tempo_max_bpm)
+    return {"raw_rms": rms, "onset_strength": float(np.mean(np.maximum(onset, 0))) if onset.size else 0.0}
 
 
-def _stabilize_bpm(records: list[WindowFeatures]) -> bool:
-    original = [record.bpm for record in records]
-    changed = False
-    for index in range(1, len(records) - 1):
-        before, current, after = original[index - 1:index + 2]
-        if before is None or current is None or after is None:
+def _predict(record: WindowFeatures, samples: np.ndarray, sr: int, result: AnalysisResult) -> None:
+    try:
+        score = ai_model.predict_danceability(samples, sr)
+        if score is None:
+            raise ai_model.ModelUnavailable("The model did not produce a danceability score.")
+        if not math.isfinite(score) or not 0 <= score <= 1:
+            raise ai_model.ModelInferenceError("The model produced an invalid danceability score.")
+        record.danceability = float(score)
+        record.ai_status = "ok"
+    except (ai_model.ModelUnavailable, ai_model.ModelInferenceError) as exc:
+        unavailable = isinstance(exc, ai_model.ModelUnavailable)
+        record.ai_status = "unavailable" if unavailable else "error"
+        reason = "Danceability unavailable" if unavailable else "Danceability inference failed"
+        warning = f"{reason}. {exc}"
+        if warning not in result.warnings:
+            result.warnings.append(warning)
+
+
+def _legacy_projection(
+    windows: list[tuple[float, float, np.ndarray]], features: dict[str, list[WindowFeatures]]
+) -> list[WindowFeatures]:
+    """Retain the old grid as a compatibility view of the native observations."""
+    rows = [WindowFeatures(start, end, (start + end) / 2) for start, end, _ in windows]
+    for row in rows:
+        for name, columns in _LEGACY_FIELDS.items():
+            candidates = (obs for obs in features[name] if obs.start_s <= row.center_s < obs.end_s)
+            nearest = min(candidates, key=lambda obs: abs(obs.center_s - row.center_s), default=None)
+            if nearest is not None:
+                for column in columns:
+                    setattr(row, column, getattr(nearest, column))
+
+    # Keep each AI result on at most one legacy row. Native events remain available
+    # even when a coarse legacy grid has fewer rows than AI observations.
+    available = set(range(len(rows)))
+    for obs in features["danceability"]:
+        if obs.ai_status == "not_run":
             continue
-        if abs(before - after) <= 2 and max(before, current, after) - min(before, current, after) <= 8:
-            smoothed = sorted((before, current, after))[1]
-            if smoothed != current:
-                records[index].bpm = smoothed
-                changed = True
-    return changed
+        covering = (index for index in available if rows[index].start_s <= obs.center_s < rows[index].end_s)
+        index = min(covering, key=lambda i: (abs(rows[i].center_s - obs.center_s), i), default=None)
+        if index is not None:
+            rows[index].ai_status = obs.ai_status
+            rows[index].danceability = obs.danceability
+            available.remove(index)
+    if features["danceability"] and all(obs.ai_status == "unavailable" for obs in features["danceability"]):
+        for row in rows:
+            row.ai_status = "unavailable"
+    return rows
 
 
 def analyze_file(path: Path, config: WindowConfig, use_ai: bool = True) -> AnalysisResult:
@@ -92,8 +145,6 @@ def analyze_with_playback(
     audio = decode_audio(path, config.sample_rate, max_duration_seconds=config.max_duration_seconds)
     analyzed_duration = len(audio) / config.sample_rate
     windows = make_windows(audio, config.sample_rate, config)
-    if not windows:
-        raise InvalidAudioError(f"Audio must be at least {config.min_window_seconds:g} seconds long.")
     result = AnalysisResult(
         source_name=path.name,
         duration_s=max(duration or analyzed_duration, analyzed_duration),
@@ -105,69 +156,60 @@ def analyze_with_playback(
     )
     if duration is None:
         result.warnings.append("Source duration is unavailable. The duration shown covers decoded audio.")
-    if progress:
-        progress(0, len(windows))
 
-    unavailable = False
-    has_signal = np.any(np.abs(audio) > 1e-5)
-    if use_ai and not has_signal:
-        reason = ai_model.model_unavailability_reason()
-        if reason:
-            unavailable = True
-            result.warnings.append(f"Danceability unavailable. {reason}")
-        else:
-            result.warnings.append("Danceability was skipped for silent audio.")
-    ai_stride = max(1, math.ceil(30 / config.hop_seconds))
-    for index, (start, end, samples) in enumerate(windows):
-        dsp = extract_dsp_features(
-            samples, config.sample_rate, start, end,
-            tempo_min_bpm=config.tempo_min_bpm, tempo_max_bpm=config.tempo_max_bpm,
+    native_windows = {}
+    for feature, (window_field, hop_field) in _FEATURE_SETTINGS.items():
+        feature_config = replace(
+            config, window_seconds=getattr(config, window_field), hop_seconds=getattr(config, hop_field)
         )
-        dsp = {key: (float(value) if math.isfinite(value) else None)
-               if isinstance(value, (float, np.floating, np.integer)) else value
-               for key, value in dsp.items()}
-        record = WindowFeatures(start, end, (start + end) / 2, **dsp)
-        if use_ai and unavailable:
-            record.ai_status = "unavailable"
-        elif use_ai and index % ai_stride == 0:
-            if dsp["raw_rms"] is None or dsp["raw_rms"] < 1e-5:
-                record.ai_status = "not_run"
-            else:
-                try:
-                    score = ai_model.predict_danceability(samples, config.sample_rate)
-                    if score is None:
-                        raise ai_model.ModelUnavailable("The model did not produce a danceability score.")
-                    if not math.isfinite(score) or not 0 <= score <= 1:
-                        raise ai_model.ModelInferenceError("The model produced an invalid danceability score.")
-                    record.danceability = float(score)
-                    record.ai_status = "ok"
-                except ai_model.ModelUnavailable as exc:
-                    unavailable = True
-                    record.ai_status = "unavailable"
-                    result.warnings.append(f"Danceability unavailable. {exc}")
-                except ai_model.ModelInferenceError as exc:
-                    record.ai_status = "error"
-                    warning = f"Danceability inference failed. {exc}"
-                    if warning not in result.warnings:
-                        result.warnings.append(warning)
-        result.windows.append(record)
-        if progress:
-            progress(index + 1, len(windows))
+        native_windows[feature] = make_windows(audio, config.sample_rate, feature_config)
+    total = sum(map(len, native_windows.values()))
+    done = 0
+    if progress:
+        progress(done, total)
 
-    if unavailable:
-        for record in result.windows:
-            if record.ai_status == "not_run":
-                record.ai_status = "unavailable"
-    if _stabilize_bpm(result.windows):
-        result.warnings.append("A three-window median smoothed isolated, small BPM fluctuations.")
-    _relative_energy(result.windows)
+    for feature, observations in native_windows.items():
+        records = []
+        unavailable = False
+        attempted = False
+        for start, end, samples in observations:
+            measured = _measure(feature, samples, config) if feature != "danceability" or use_ai else {}
+            record = WindowFeatures(start, end, (start + end) / 2, **measured)
+            if feature == "danceability" and use_ai:
+                if unavailable:
+                    record.ai_status = "unavailable"
+                elif record.raw_rms >= 1e-5:
+                    attempted = True
+                    _predict(record, samples, config.sample_rate, result)
+                    unavailable = record.ai_status == "unavailable"
+            records.append(record)
+            done += 1
+            if progress:
+                progress(done, total)
+        if feature == "danceability" and use_ai and not attempted:
+            reason = ai_model.model_unavailability_reason()
+            unavailable = reason is not None
+            result.warnings.append(
+                f"Danceability unavailable. {reason}" if unavailable else "Danceability was skipped for silent audio."
+            )
+        if unavailable:
+            for record in records:
+                if record.ai_status == "not_run":
+                    record.ai_status = "unavailable"
+        result.feature_windows[feature] = records
+
+    stabilize_tempo(result.feature_windows["bpm"])
+    stabilize_keys(result.feature_windows["key"])
+    normalize_energy(result.feature_windows["energy"])
+    result.windows = _legacy_projection(windows, result.feature_windows)
+
     playback = io.BytesIO()
     sf.write(playback, audio, config.sample_rate, format="WAV", subtype="PCM_16")
     return result, playback.getvalue()
 
 
-def analysis_json(result: AnalysisResult) -> str:
-    return json.dumps(asdict(result), indent=2, allow_nan=False)
+def analysis_json(result: AnalysisResult, **collections: list[dict]) -> str:
+    return json.dumps({**asdict(result), **collections}, indent=2, allow_nan=False)
 
 
 def windows_csv(result: AnalysisResult) -> str:
@@ -175,4 +217,15 @@ def windows_csv(result: AnalysisResult) -> str:
     writer = csv.DictWriter(buffer, fieldnames=[field.name for field in fields(WindowFeatures)])
     writer.writeheader()
     writer.writerows(asdict(record) for record in result.windows)
+    return buffer.getvalue()
+
+
+def feature_windows_csv(result: AnalysisResult) -> str:
+    """Export one row per native feature observation, with its actual bounds."""
+    buffer = io.StringIO(newline="")
+    columns = ["feature", *(field.name for field in fields(WindowFeatures))]
+    writer = csv.DictWriter(buffer, fieldnames=columns)
+    writer.writeheader()
+    for name, records in result.feature_windows.items():
+        writer.writerows({"feature": name, **asdict(record)} for record in records)
     return buffer.getvalue()
