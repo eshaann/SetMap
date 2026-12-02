@@ -1,0 +1,77 @@
+:root {
+  color-scheme: dark;
+  font: 1rem ui-sans-serif, system-ui, sans-serif;
+  color: #e5ebf4;
+}
+
+body {
+  margin: 0;
+}
+
+.player {
+  padding: 0.75rem 1rem;
+  background: #141923;
+  border: 1px solid #384457;
+  border-radius: 0.5rem;
+}
+
+.transport {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+}
+
+#play-toggle {
+  min-width: 4.5rem;
+  min-height: 2.5rem;
+  padding: 0.35rem 0.7rem;
+  font: inherit;
+  font-weight: 600;
+  color: #101820;
+  background: #81d5be;
+  border: 0;
+  border-radius: 0.35rem;
+  cursor: pointer;
+}
+
+#play-toggle:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.position {
+  flex: 1;
+  min-width: 0;
+}
+
+#seek {
+  display: block;
+  width: 100%;
+  margin: 0;
+  height: 1.2rem;
+  accent-color: #81d5be;
+  cursor: pointer;
+}
+
+#seek:disabled {
+  cursor: default;
+}
+
+button:focus-visible, input:focus-visible {
+  outline: 2px solid #a6cafa;
+  outline-offset: 3px;
+}
+
+.times {
+  display: flex;
+  justify-content: space-between;
+  color: #bccbdc;
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+}
+
+#player-status {
+  margin-top: 0.5rem;
+  color: #ffbb9b;
+  font-size: 0.85rem;
+}

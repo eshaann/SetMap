@@ -45,4 +45,7 @@ COPY scripts/setup_model.py ./scripts/
 USER setmap
 ENV NUMBA_CACHE_DIR=/tmp/setmap-numba
 RUN python -m scripts.setup_model
+COPY setmap/similarity.py ./setmap/
+COPY scripts/setup_embeddings.py ./scripts/
+RUN python -m scripts.setup_embeddings
 COPY --from=core /app/ /app/

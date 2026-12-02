@@ -1,6 +1,40 @@
 """Shared analysis contracts. Times use seconds and normalized scores use [0, 1]."""
 
 from dataclasses import dataclass, field
+from math import isfinite
+
+
+MAX_SEGMENT_SECONDS = 1800.0
+
+
+@dataclass(frozen=True)
+class Segment:
+    """A half-open range on the original recording timeline."""
+
+    start_s: float
+    end_s: float
+
+    def __post_init__(self) -> None:
+        if not (isfinite(self.start_s) and isfinite(self.end_s) and 0 <= self.start_s < self.end_s):
+            raise ValueError("Segment bounds must be finite, nonnegative, and increasing.")
+
+    @property
+    def duration_s(self) -> float:
+        return self.end_s - self.start_s
+
+    @classmethod
+    def from_duration(cls, duration_s: float, start_s: float = 0.0) -> "Segment":
+        """Select a full-length preview, or the whole recording when shorter."""
+        if not (isfinite(duration_s) and duration_s > 0 and isfinite(start_s)):
+            raise ValueError("Recording duration must be positive and both times must be finite.")
+        start = min(max(0.0, start_s), max(0.0, duration_s - MAX_SEGMENT_SECONDS))
+        return cls(start, min(duration_s, start + MAX_SEGMENT_SECONDS))
+
+    def to_absolute(self, relative_s: float) -> float:
+        return self.start_s + relative_s
+
+    def to_relative(self, absolute_s: float) -> float:
+        return absolute_s - self.start_s
 
 
 @dataclass(frozen=True)
@@ -56,3 +90,9 @@ class AnalysisResult:
     warnings: list[str] = field(default_factory=list)
     cache_key: str | None = None
     feature_windows: dict[str, list[WindowFeatures]] = field(default_factory=dict)
+    segment_start_s: float = 0.0
+
+    @property
+    def segment_end_s(self) -> float:
+        """End of the decoded preview on the original recording timeline."""
+        return self.segment_start_s + self.analyzed_duration_s

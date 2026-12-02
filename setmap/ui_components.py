@@ -1,16 +1,18 @@
 """Streamlit controls for inspecting a roadmap at a single timestamp."""
 
 from collections import Counter
-from functools import partial
-from math import ceil
+from dataclasses import dataclass, field
+from functools import lru_cache, partial
+from math import nextafter
 from statistics import median
 
+import plotly.graph_objects as go
 import streamlit as st
 
 from setmap.camelot import KEY_BY_CODE, KeySegment, build_wheel, harmonic_neighbors
-from setmap.charts import build_roadmap, format_timestamp, overlay_events
+from setmap.charts import build_roadmap, format_timestamp, highlight_events, overlay_events
 from setmap.event_schema import SetEvent
-from setmap.event_ui import clear_event_selection, event_playback_target, jump_to, seek_chart_point
+from setmap.event_ui import event_playback_target, jump_to, seek_chart_point
 from setmap.schema import AnalysisResult, WindowFeatures
 
 
@@ -45,7 +47,7 @@ def _feature(result: AnalysisResult, name: str) -> list[WindowFeatures]:
 
 def render_header(result: AnalysisResult) -> None:
     st.subheader(result.source_name)
-    st.caption(f"{format_timestamp(result.analyzed_duration_s)} analyzed")
+    st.caption(f"{format_timestamp(result.segment_start_s)}–{format_timestamp(result.segment_end_s)} analyzed")
     tempo = [
         row.bpm for row in _feature(result, "bpm")
         if row.bpm is not None and row.bpm_confidence is not None and row.bpm_confidence >= 0.4
@@ -92,28 +94,6 @@ def render_header(result: AnalysisResult) -> None:
         st.warning(warning)
 
 
-def timestamp_widget_key(result: AnalysisResult) -> str:
-    last_second = max(0, ceil(result.analyzed_duration_s) - 1)
-    return f"roadmap_time_{result.cache_key or result.source_name}_{last_second}"
-
-
-def select_timestamp(result: AnalysisResult) -> float:
-    """Select an integer second strictly inside the available playback range."""
-    last_second = max(0, ceil(result.analyzed_duration_s) - 1)
-    if last_second == 0:
-        return 0.0
-    return float(
-        st.slider(
-            "Timestamp in seconds",
-            min_value=0,
-            max_value=last_second,
-            value=0,
-            key=timestamp_widget_key(result),
-            on_change=clear_event_selection, args=(timestamp_widget_key(result),),
-        )
-    )
-
-
 def window_at_timestamp(
     records: list[WindowFeatures], selected_s: float
 ) -> WindowFeatures | None:
@@ -126,6 +106,30 @@ def window_at_timestamp(
     )
 
 
+@dataclass
+class PreparedRoadmap:
+    figures: dict[str, go.Figure]
+    active_events: set[str] = field(default_factory=set)
+
+
+def prepare_roadmap(
+    records: list[WindowFeatures], *,
+    duration_s: float | None = None,
+    feature_windows: dict[str, list[WindowFeatures]] | None = None,
+    show_raw_bpm: bool = False,
+    start_s: float = 0.0,
+    events: tuple[SetEvent, ...] = (),
+) -> PreparedRoadmap:
+    """Prepare session-local charts once before the playback fragment begins."""
+    figures = build_roadmap(
+        records, duration_s=duration_s, feature_windows=feature_windows, show_raw_bpm=show_raw_bpm, start_s=start_s
+    )
+    overlay_events(figures["energy"], events, -1)
+    for figure in figures.values():
+        figure.add_vline(x=0, line_color="#BCCBDC", line_dash="dot", line_width=2)
+    return PreparedRoadmap(figures)
+
+
 def render_roadmap(
     records: list[WindowFeatures], selected_s: float, *,
     duration_s: float | None = None,
@@ -135,25 +139,31 @@ def render_roadmap(
     selected_event: str | None = None,
     timestamp_key: str | None = None,
     lead_in_s: int = 7,
+    prepared: PreparedRoadmap | None = None,
 ) -> None:
     if not records and not any((feature_windows or {}).values()):
         st.info("No analysis windows to display.")
         return
-    roadmap = build_roadmap(
-        records, duration_s=duration_s, feature_windows=feature_windows, show_raw_bpm=show_raw_bpm
+    roadmap = prepared if prepared is not None else prepare_roadmap(
+        records, duration_s=duration_s, feature_windows=feature_windows, show_raw_bpm=show_raw_bpm, events=events,
     )
+    active_ids = {
+        event.event_id for event in events
+        if event.event_id == selected_event or event.start_time <= selected_s < event.end_time
+    }
+    if active_ids != roadmap.active_events:
+        highlight_events(roadmap.figures["energy"], active_ids)
+        roadmap.active_events = active_ids
     event_targets = {event.event_id: event_playback_target(event, lead_in_s) for event in events}
-    for name, figure in roadmap.items():
-        if name == "energy":
-            overlay_events(figure, events, selected_s, selected_event)
-        figure.add_vline(x=selected_s, line_color="#BCCBDC", line_dash="dot", line_width=2)
+    for name, figure in roadmap.figures.items():
+        figure.layout.shapes[-1].update(x0=selected_s, x1=selected_s)
         chart_key = f"roadmap_{name}"
         on_select = "ignore"
-        if timestamp_key and duration_s and duration_s > 1:
+        if timestamp_key and duration_s and duration_s > 0:
             targets = []
             for trace in figure.data:
                 if trace.type == "bar":
-                    targets.append([(ceil(start), None) for start in trace.base])
+                    targets.append([(start, None) for start in trace.base])
                 elif trace.ids is not None:
                     targets.append([(event_targets[event_id], event_id) for event_id in trace.ids])
                 else:
@@ -182,10 +192,16 @@ def _window_span(window: WindowFeatures) -> str:
     return f"{start}–{end}"
 
 
+def _analysis_position(selected_s: float, duration_s: float) -> float:
+    # At media end, inspect the last playable instant against half-open windows.
+    return nextafter(duration_s, 0.0) if selected_s == duration_s else selected_s
+
+
 def render_details(result: AnalysisResult, selected_s: float) -> None:
     st.subheader(f"At {format_timestamp(selected_s)}")
+    position = _analysis_position(selected_s, result.segment_end_s)
     tempo, harmony, loudness, dance = (
-        window_at_timestamp(_feature(result, name), selected_s)
+        window_at_timestamp(_feature(result, name), position)
         for name in ("bpm", "key", "energy", "danceability")
     )
     bpm, key, energy, ai = st.columns(4)
@@ -229,8 +245,10 @@ def render_details(result: AnalysisResult, selected_s: float) -> None:
         ai.caption("No model window covers this time")
 
 
-def render_playback(audio_wav: bytes, selected_s: float) -> None:
-    st.audio(audio_wav, format="audio/wav", start_time=int(selected_s))
+@lru_cache(maxsize=32)
+def _wheel_figure(active: str | None, inspected: str | None) -> go.Figure:
+    # The display only serializes this figure, which contains no recording-specific data.
+    return build_wheel(active, inspected)
 
 
 def render_harmony(
@@ -238,14 +256,15 @@ def render_harmony(
     duration_s: float, timestamp_key: str,
 ) -> None:
     st.subheader("Camelot wheel")
-    current = next((row for row in segments if row.start_s <= selected_s < row.end_s), None)
+    position = _analysis_position(selected_s, duration_s)
+    current = next((row for row in segments if row.start_s <= position < row.end_s), None)
     code = current.camelot if current else None
     wheel, navigation = st.columns(2)
     inspected = navigation.selectbox(
         "Find a key", [None, *KEY_BY_CODE],
         format_func=lambda value: "All keys" if value is None else f"{value} · {KEY_BY_CODE[value]}",
     )
-    wheel.plotly_chart(build_wheel(code, inspected), theme=None, key="camelot_wheel",
+    wheel.plotly_chart(_wheel_figure(code, inspected), theme=None, key="camelot_wheel",
                        config={"displayModeBar": False})
     if code:
         navigation.write(f"Current key · {code} · {current.key}")
@@ -265,8 +284,8 @@ def render_harmony(
         }
         segment = options.get(navigation.selectbox("Key segment", options, index=None))
         navigation.button(
-            "Seek to key segment", disabled=segment is None or duration_s <= 1,
-            on_click=jump_to, args=(timestamp_key, ceil(segment.start_s) if segment else 0, duration_s),
+            "Seek to key segment", disabled=segment is None or duration_s <= 0,
+            on_click=jump_to, args=(timestamp_key, segment.start_s if segment else 0, duration_s),
         )
     else:
         navigation.caption("No segments for this key.")

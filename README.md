@@ -56,10 +56,46 @@ Model setup downloads the official MusiCNN graph and metadata to `models/`. Set 
 python -m scripts.make_demo_audio
 ```
 
-1. Upload the generated WAV or your own recording. MP4 and MPEG4 uploads use their first audio stream. The upload limit is 200 MB by default. An MP3 or compressed MP4 can fit longer recordings where an uncompressed WAV exceeds the limit.
-2. Leave the default 15-minute analysis limit or adjust it to between 1 and 30 minutes. Select **Run Analysis**.
-3. Use the timestamp slider, a track jump, a key segment, or an event seek button to position the shared timeline. Press Play to listen from that point. Drop navigation starts seven seconds early by default so you can hear the lead-in.
+1. Upload the generated WAV or your own recording. MP4 and MPEG4 uploads use their first audio stream. The local upload limit is 512 MB. An MP3 or compressed MP4 can fit longer recordings where an uncompressed WAV exceeds the limit.
+2. Long recordings show a segment selector. Enter the starting time in seconds and use the shaded preview to check the 30-minute range. Shorter recordings use their entire length. Select **Analyze Selected Segment**.
+3. Press **Play** in the player pinned to the bottom of the roadmap. The seek bar, position, feature details, and Camelot wheel follow the recording. Scrub the player or select a chart point, track, key segment, or event to seek. Drop navigation starts seven seconds early by default. Seeking keeps the player in its current playing or paused state. A new upload or a change to the preview duration starts paused at the beginning. Other display and analysis-window changes keep the current preview and playback position.
 4. Download **feature CSV** for one row per feature window with its actual timestamps. **CSV** retains the original shared grid for existing consumers. **JSON** includes both views, analysis metadata, and separate `events`, `key_segments`, and `recognized_tracks` collections. Download events as CSV or JSON, key segments as CSV, and track segments from the tracklist CSV. The dedicated event JSON includes the candidates before consolidation.
+
+## Playback synchronization
+
+SetMap uses an HTML5 player in a Streamlit v1 component. The browser clock controls playback and sends a fractional position to Streamlit roughly once per second, with immediate reports on play, pause, seek, and end. Roadmap navigation sends a numbered seek request to the player. The browser applies each request once, preserving play or pause, and acknowledges the revision.
+
+Playback reports rerun only the dashboard fragment. The fragment reuses the existing analysis and prepared Plotly traces. Streamlit serves the decoded preview separately from the position messages. The player shows original-recording time and the selected segment’s endpoint. The seek bar plays only the extracted segment. While playing, the Python-rendered details and cursors can lag behind the browser by about one refresh interval.
+
+For the optional Chromium regression check, install Playwright in the development environment. The test fixture uses generated audio and known analysis rows. Chromium decodes and plays the audio using its software clock so the check can run without a system audio device.
+
+```bash
+python -m pip install playwright
+python -m playwright install chromium
+python -m streamlit run tests/browser_playback_app.py --server.port 8521
+```
+
+In another terminal, run:
+
+```bash
+python -m scripts.smoke_playback --fixture-url http://127.0.0.1:8521
+```
+
+## Advanced analysis
+
+FFprobe reads the audio-stream duration from metadata. FFmpeg seeks to the selected start before decoding, then reads only the selected interval. Extraction, fingerprint matching, and event detection use preview-relative time. Feature rows, recognition spans, event evidence timestamps, charts, and exports use original-recording seconds. The player converts incoming seeks back to preview-relative seconds. Exported JSON includes the decoded segment’s start and end.
+
+- **Harmonic progression** compares Camelot regions with at least 20 seconds of evidence and key confidence of at least 0.20. It identifies identical keys, adjacent numbers on the same ring, relative major/minor keys, other movement, and insufficient evidence. Fingerprint-supported boundaries are labeled separately. Use **Seek** to inspect a change on the Camelot wheel.
+- **Set chapters** use sustained shifts in energy and reliable BPM, plus structural event evidence. The default minimum is 90 seconds. Chapter descriptions report measured observations and candidate events. The timeline and chapter detail controls both seek to chapter starts.
+- **Grounded summaries** work offline. For optional local Ollama selection and ordering of those facts, start Ollama and set `SETMAP_OLLAMA_MODEL` to an installed model tag before launching Streamlit. Only evidence-backed fact IDs are accepted. The deterministic summary remains available if the service or response fails. The endpoint is `127.0.0.1:11434`; for containers, use a shared local host network where supported.
+
+### Learned musical similarity
+
+The AI image automatically installs the official MSD-MusiCNN embedding weights. For a local Python installation with the AI runtime, run `python -m scripts.setup_embeddings`. Select **Compute Musical Similarity** after analyzing a segment.
+
+The model reads 16 kHz mono audio and returns 200-dimensional vectors from its penultimate dense layer. SetMap averages patches within non-overlapping 30-second sections and skips silence and tails under three seconds. The trajectory shows two PCA components fitted to the segment’s L2-normalized embeddings. The symmetric heatmap shows their pairwise cosine similarities. Click a point or use the timestamp selector to seek. [Essentia embedding model](https://essentia.upf.edu/models.html#msd-musicnn)
+
+Analysis and embedding results are bounded session caches. Their keys include the source hash and both requested segment bounds, with analysis configuration or model identity as applicable. The app also caches chapters, summaries, decoded previews, and recognition evidence. Playback position changes only rerender the dashboard. Use the separate CSV and JSON exports for chapter, harmony, and similarity data.
 
 ## Identify tracks
 
@@ -88,7 +124,7 @@ The **Musical structure** controls filter candidate types, toggle overlays on th
 - **Drops** require a return after a breakdown. At default sensitivity, two measurements must rise by at least 30% of their recovered level. The rise must be sustained, with 65% of the measured change arriving within one feature window. Nearby duplicate drop candidates use an eight-second cooldown.
 - **Transitions** can use repeated detections of two different tracks. A singleton needs corroborating spectral evidence. The time between the last detection of one track and the first of the next defines an uncertainty interval. Audio-only candidates compare spectral distributions across stable five-second contexts with a one-second guard per side. At default sensitivity the novelty threshold starts at 0.30 and may rise against the recording baseline. Either type can be approximate, and a timbral change can happen within one track.
 
-The Camelot strip groups consecutive equivalent estimates and shows uncovered sections as Unknown. The wheel highlights the current key and shows the conventional key name and confidence. Choose **Find a key** to highlight a sector and its conventional harmonic neighbors, then choose a matching segment to seek. **Raw key predictions** lists the underlying observations. Click a plotted observation, a segment, or an event marker to seek. The shared slider and jump controls also provide navigation when a chart has no selectable measurements.
+The Camelot strip groups consecutive equivalent estimates and shows uncovered sections as Unknown. The wheel highlights the current key and shows the conventional key name and confidence. Choose **Find a key** to highlight a sector and its conventional harmonic neighbors, then choose a matching segment to seek. **Raw key predictions** lists the underlying observations. Click a plotted observation, a segment, or an event marker to seek. The player seek bar and jump controls also provide navigation when a chart has no selectable measurements.
 
 ## Reading the roadmap
 

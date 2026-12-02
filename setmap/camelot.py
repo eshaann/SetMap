@@ -23,14 +23,14 @@ class KeySegment:
     confidence: float | None
 
 
-def key_segments(records: list[WindowFeatures], duration_s: float) -> list[KeySegment]:
+def key_segments(records: list[WindowFeatures], duration_s: float, *, start_s: float = 0.0) -> list[KeySegment]:
     """Group neighboring display cells while preserving unmeasured gaps."""
     cells = []
     starts = {}
     ends = {}
     rows = sorted(records, key=lambda row: (row.center_s, row.start_s))
     for index, row in enumerate(rows):
-        start, end = max(0.0, row.start_s), min(duration_s, row.end_s)
+        start, end = max(start_s, row.start_s), min(duration_s, row.end_s)
         if start < end:
             starts.setdefault(start, []).append(index)
             ends.setdefault(end, []).append(index)
@@ -49,7 +49,7 @@ def key_segments(records: list[WindowFeatures], duration_s: float) -> list[KeySe
         cells.append((prior_start, end, code, estimates))
 
     active = set()
-    boundaries = sorted({0.0, duration_s, *starts, *ends})
+    boundaries = sorted({start_s, duration_s, *starts, *ends})
     for start, end in zip(boundaries, boundaries[1:]):
         active.difference_update(ends.get(start, ()))
         active.update(starts.get(start, ()))

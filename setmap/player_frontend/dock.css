@@ -1,0 +1,19 @@
+/* Use the roadmap's content width even when the sidebar is resized. */
+.st-key-playback_width {
+  container-type: inline-size;
+  min-height: 6rem;
+}
+
+.st-key-playback_dock {
+  position: fixed;
+  bottom: 0;
+  width: 100cqw;
+  z-index: 10;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  background: var(--background-color, #0e1117);
+  box-shadow: 0 -6px 16px rgb(0 0 0 / 25%);
+}
+
+[data-testid="stMain"]:has(.st-key-playback_dock) {
+  scroll-padding-bottom: 6rem;
+}

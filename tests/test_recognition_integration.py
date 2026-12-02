@@ -87,7 +87,32 @@ def test_recognition_cache_refresh_and_separate_exports(tmp_path, monkeypatch):
 def test_recognition_session_preserves_feature_charts_and_downloads(
     demo_wave, monkeypatch, tmp_path, recognize_first,
 ):
-    from setmap import ai_model
+    from setmap import ai_model, events, pipeline, player, structural_features
+
+    reports = {}
+    monkeypatch.setattr(player, "_COMPONENT", lambda **kwargs: reports.get("position"))
+    analysis_calls = []
+    measure = pipeline.analyze_with_playback
+    structure = structural_features.extract_structural_features
+    derive = events.analyze_events
+    structure_calls = []
+    event_calls = []
+
+    def track_analysis(*args, **kwargs):
+        analysis_calls.append(True)
+        return measure(*args, **kwargs)
+
+    def track_structure(*args, **kwargs):
+        structure_calls.append(True)
+        return structure(*args, **kwargs)
+
+    def track_events(*args, **kwargs):
+        event_calls.append(True)
+        return derive(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "analyze_with_playback", track_analysis)
+    monkeypatch.setattr(structural_features, "extract_structural_features", track_structure)
+    monkeypatch.setattr(events, "analyze_events", track_events)
 
     calls = []
 
@@ -122,9 +147,9 @@ def test_recognition_session_preserves_feature_charts_and_downloads(
 
     next(widget for widget in app.checkbox if widget.label == "Run pretrained danceability model").uncheck().run()
     if not recognize_first:
-        next(widget for widget in app.button if widget.label == "Run Analysis").click().run()
+        next(widget for widget in app.button if widget.label == "Analyze Selected Segment").click().run()
         assert not app.exception
-        assert len(app.get("plotly_chart")) == 5
+        assert len(app.get("plotly_chart")) == 6
         assert not calls
 
     next(widget for widget in app.checkbox if widget.label == "Enable automatic track identification").check().run()
@@ -133,21 +158,27 @@ def test_recognition_session_preserves_feature_charts_and_downloads(
     assert calls == [0]
     if recognize_first:
         assert len(app.get("plotly_chart")) == 1
-        assert len(app.get("audio")) == 1
+        assert app.session_state["setmap_playback_state"][1].position_s == 0
         labels = {widget.proto.label for widget in app.get("download_button")}
         assert labels == {"Download recognition JSON", "Download raw recognition CSV", "Download tracklist CSV",
                           "Download events JSON", "Download events CSV"}
-        next(widget for widget in app.button if widget.label == "Run Analysis").click().run()
+        next(widget for widget in app.button if widget.label == "Analyze Selected Segment").click().run()
         assert not app.exception
         assert calls == [0]
 
-    assert len(app.get("plotly_chart")) == 6
+    assert len(app.get("plotly_chart")) == 7
     assert "Browser Fixture Track" in [widget.value for widget in app.text]
 
-    next(widget for widget in app.slider if widget.label == "Timestamp in seconds").set_value(10).run()
+    assert not any(widget.label == "Timestamp in seconds" for widget in app.slider)
+    before = (len(analysis_calls), len(structure_calls), len(event_calls))
+    for serial, position in enumerate((3.5, 5.75, 10.25), 1):
+        reports["position"] = {"position_s": position, "duration_s": 24, "playing": True,
+                               "seek_revision": 0, "serial": serial, "origin": "playback"}
+        app.run()
+    assert (len(analysis_calls), len(structure_calls), len(event_calls)) == before
     assert not app.exception
     assert calls == [0]
-    assert app.get("audio")[0].proto.start_time == 10
+    assert app.session_state["setmap_playback_state"][1].position_s == 10.25
     labels = {widget.proto.label for widget in app.get("download_button")}
     assert {"Download CSV", "Download feature CSV", "Download JSON", "Download recognition JSON",
             "Download raw recognition CSV", "Download tracklist CSV"} <= labels
@@ -162,9 +193,10 @@ def test_recognition_session_preserves_feature_charts_and_downloads(
     next(widget for widget in app.number_input if widget.label == "BPM hop in seconds").set_value(10).run()
     assert not app.exception
     assert calls == [0, 0]
+    assert len(analysis_calls) == 1
     assert len(app.get("plotly_chart")) == 1
     assert "Browser Fixture Track" in [widget.value for widget in app.text]
-    assert app.get("audio")[0].proto.start_time == 10
+    assert app.session_state["setmap_playback_state"][1].position_s == 10.25
     labels = {widget.proto.label for widget in app.get("download_button")}
     assert labels == {"Download recognition JSON", "Download raw recognition CSV", "Download tracklist CSV",
                           "Download events JSON", "Download events CSV"}
