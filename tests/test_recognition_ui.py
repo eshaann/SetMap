@@ -26,30 +26,26 @@ def test_recognition_timeline_uses_shared_axis_and_marks_uncertainty():
     )
 
 
-def test_tracklist_jump_updates_shared_slider_and_audio_player():
+def test_tracklist_jump_queues_a_fractional_seek():
     app = AppTest.from_string("""
 from setmap.recognition_schema import TrackObservation, TrackSegment
 from setmap.recognition_ui import render_recognition
-from setmap.schema import AnalysisResult, WindowConfig
-from setmap.ui_components import render_playback, select_timestamp, timestamp_widget_key
+from setmap.player import render_synced_player
 
-result = AnalysisResult("demo.wav", 90, 90, WindowConfig(), [])
-selected = select_timestamp(result)
+selected = render_synced_player("/media/demo.wav", 90, key="fixture").position_s
 render_recognition(
     [TrackObservation(60, 60, 72, "matched", title="Fixture track", artist="Fixture artist")],
     [TrackSegment(0, 50, "unknown"),
-     TrackSegment(50, 90, "matched", title="Fixture track", artist="Fixture artist", first_detection=60)],
-    90, selected, timestamp_key=timestamp_widget_key(result),
+     TrackSegment(50, 90, "matched", title="Fixture track", artist="Fixture artist", first_detection=60.5)],
+    90, selected, timestamp_key="fixture",
 )
-render_playback(b"test audio", selected)
 """).run()
     assert not app.exception
     assert "Fixture track" in [field.value for field in app.text]
     assert "Fixture artist" in [field.value for field in app.text]
     app.button(key="track_jump_0").click().run()
     assert not app.exception
-    assert app.slider[0].value == 60
-    assert app.get("audio")[0].proto.start_time == 60
+    assert app.session_state["setmap_playback_state"][1].pending_seek.position_s == 60.5
 
 
 def test_recognition_settings_are_opt_in_and_disable_run_without_upload():

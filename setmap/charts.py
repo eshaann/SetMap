@@ -11,25 +11,24 @@ from setmap.schema import WindowFeatures
 
 
 def format_timestamp(seconds: float, *, precise: bool = False) -> str:
-    if precise:
-        minutes, tenths = divmod(round(seconds * 10), 600)
-        whole, fraction = divmod(tenths, 10)
-        suffix = f".{fraction}" if fraction else ""
-        return f"{minutes}:{whole:02d}{suffix}"
-    minutes, whole = divmod(int(seconds), 60)
-    return f"{minutes}:{whole:02d}"
+    whole, fraction = divmod(round(seconds * 10), 10) if precise else (int(seconds), 0)
+    minutes, second = divmod(whole, 60)
+    hours, minute = divmod(minutes, 60)
+    base = f"{hours}:{minute:02d}:{second:02d}" if hours else f"{minute}:{second:02d}"
+    return f"{base}.{fraction}" if fraction else base
 
 
-def _time_axis(end_s: float) -> dict:
+
+def _time_axis(end_s: float, start_s: float = 0.0) -> dict:
     step = next(
-        (interval for interval in (5, 10, 15, 30, 60, 120, 300) if end_s / interval <= 8),
+        (interval for interval in (5, 10, 15, 30, 60, 120, 300) if (end_s - start_s) / interval <= 8),
         600,
     )
-    ticks = list(range(0, ceil(end_s), step))
+    ticks = list(range(ceil(start_s / step) * step, ceil(end_s), step))
     if end_s % step == 0:
         ticks.append(int(end_s))
     return {
-        "range": [0, end_s],
+        "range": [start_s, end_s],
         "tickvals": ticks,
         "ticktext": [format_timestamp(tick) for tick in ticks],
         "fixedrange": True,
@@ -38,7 +37,7 @@ def _time_axis(end_s: float) -> dict:
     }
 
 
-def _base_figure(title: str, end_s: float, height: int = 212) -> go.Figure:
+def _base_figure(title: str, end_s: float, height: int = 212, *, start_s: float = 0.0) -> go.Figure:
     figure = go.Figure()
     figure.update_layout(
         template="plotly_dark",
@@ -48,7 +47,7 @@ def _base_figure(title: str, end_s: float, height: int = 212) -> go.Figure:
         height=height,
         margin={"l": 52, "r": 22, "t": 46, "b": 28},
         showlegend=False,
-        xaxis=_time_axis(end_s),
+        xaxis=_time_axis(end_s, start_s),
         yaxis={"fixedrange": True, "zeroline": False},
     )
     return figure
@@ -115,9 +114,9 @@ def _camelot_color(code: str | None) -> str:
     return f"rgb({round(255 * red)},{round(255 * green)},{round(255 * blue)})"
 
 
-def _camelot_strip(records: list[WindowFeatures], end_s: float) -> go.Figure:
+def _camelot_strip(records: list[WindowFeatures], end_s: float, start_s: float) -> go.Figure:
     left_edges, widths, codes, labels, hover = [], [], [], [], []
-    for segment in key_segments(records, end_s):
+    for segment in key_segments(records, end_s, start_s=start_s):
         start, end, code = segment.start_s, segment.end_s, segment.camelot
         key = segment.key or "Uncertain key"
         left_edges.append(start)
@@ -132,7 +131,7 @@ def _camelot_strip(records: list[WindowFeatures], end_s: float) -> go.Figure:
             _confidence_text(segment.confidence),
         ])
 
-    figure = _base_figure("Key · Camelot", end_s, height=130)
+    figure = _base_figure("Key · Camelot", end_s, height=130, start_s=start_s)
     figure.add_trace(
         go.Bar(
             orientation="h",
@@ -165,6 +164,7 @@ def _show_trace_legend(figure: go.Figure) -> None:
 def build_roadmap(
     records: list[WindowFeatures], *,
     duration_s: float | None = None,
+    start_s: float = 0.0,
     feature_windows: dict[str, list[WindowFeatures]] | None = None,
     show_raw_bpm: bool = False,
 ) -> dict[str, go.Figure]:
@@ -195,16 +195,20 @@ def build_roadmap(
         energy_plot.add_trace(_trace(energy, "smoothed_energy", "Rolling average", "#F4C86C"))
         _show_trace_legend(energy_plot)
 
-    return {
+    figures = {
         "bpm": tempo_plot,
         "energy": energy_plot,
-        "camelot": _camelot_strip(key, end_s),
+        "camelot": _camelot_strip(key, end_s, start_s),
         "danceability": _numeric_figure(
             dance, end_s, "danceability", "Danceability · MusiCNN score",
             "Measured model score", "#BC89E2", "No model predictions",
             normalized=True, markers_only=True,
         ),
     }
+    for figure in figures.values():
+        figure.update_xaxes(**_time_axis(end_s, start_s))
+    return figures
+
 
 
 _EVENT_COLORS = {
@@ -230,12 +234,14 @@ def overlay_events(
                 figure.add_vrect(
                     x0=event.start_time, x1=event.end_time, fillcolor=color,
                     opacity=0.27 if highlighted else 0.13, line_width=0, layer="below",
+                    name=event.event_id,
                 )
             if event_type in {"transition", "drop"}:
                 figure.add_vline(
                     x=event.timestamp, line_color=color,
                     line_dash="dash" if event_type == "transition" else "dot",
                     line_width=2 if highlighted else 1,
+                    name=event.event_id,
                 )
         figure.add_trace(go.Scatter(
             name=event_type.replace("_", " ").capitalize(),
@@ -253,3 +259,18 @@ def overlay_events(
         ))
     if events:
         _show_trace_legend(figure)
+
+
+def highlight_events(figure: go.Figure, active_ids: set[str]) -> None:
+    """Update a prepared event overlay's styling without rebuilding its traces."""
+    for shape in figure.layout.shapes:
+        if shape.name is None:
+            continue
+        active = shape.name in active_ids
+        if shape.type == "rect":
+            shape.opacity = 0.27 if active else 0.13
+        else:
+            shape.line.width = 2 if active else 1
+    for trace in figure.data:
+        if trace.ids is not None:
+            trace.marker.size = [13 if event_id in active_ids else 8 for event_id in trace.ids]

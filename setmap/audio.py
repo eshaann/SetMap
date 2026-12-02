@@ -66,15 +66,26 @@ def probe_duration(path: Path) -> float | None:
 
 def decode_audio(
     path: Path, sample_rate: int, *, max_duration_seconds: float | None = None,
+    start_seconds: float = 0.0,
 ) -> np.ndarray:
     """Decode the first audio stream to mono float32 in the requested sample rate."""
-    command = [
-        "ffmpeg", "-nostdin", "-v", "error", *_INPUT_OPTIONS,
+    if not math.isfinite(start_seconds) or start_seconds < 0:
+        raise InvalidAudioError("The audio start must be nonnegative and finite.")
+    if max_duration_seconds is not None and (
+        not math.isfinite(max_duration_seconds) or max_duration_seconds <= 0
+    ):
+        raise InvalidAudioError("The audio duration must be positive and finite.")
+    command = ["ffmpeg", "-nostdin", "-v", "error", *_INPUT_OPTIONS]
+    if start_seconds:
+        # Input seeking jumps to the nearest seek point, then FFmpeg discards
+        # the extra samples before the requested timestamp when transcoding.
+        command.extend(["-ss", f"{start_seconds:.6f}"])
+    command.extend([
         "-i", str(Path(path).resolve()), "-map", "0:a:0", "-vn", "-sn", "-dn",
         "-ac", "1", "-ar", str(sample_rate),
-    ]
+    ])
     if max_duration_seconds is not None:
-        command.extend(["-t", str(max_duration_seconds)])
+        command.extend(["-t", f"{max_duration_seconds:.6f}"])
     command.extend(["-f", "f32le", "-acodec", "pcm_f32le", "pipe:1"])
     samples = np.frombuffer(_run(command), dtype="<f4")
     if samples.size == 0 or not np.isfinite(samples).all():

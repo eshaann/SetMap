@@ -6,6 +6,10 @@
 !requirements-recognition.txt
 !setmap/
 !setmap/*.py
+!setmap/player_frontend/
+!setmap/player_frontend/*.html
+!setmap/player_frontend/*.css
+!setmap/player_frontend/*.js
 !scripts/
 !scripts/*.py
 

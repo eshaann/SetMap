@@ -89,43 +89,88 @@ def test_timestamp_selection_uses_closest_covering_window():
     assert window_at_timestamp([first, second], 45) is None
 
 
-def test_timestamp_control_updates_details_charts_and_playback_offset():
+def test_playback_positions_update_details_cursors_and_wheel_at_boundaries():
     app = AppTest.from_string(
         """
-from setmap.schema import AnalysisResult, WindowConfig, WindowFeatures
-from setmap.ui_components import render_details, render_playback, render_roadmap, select_timestamp
+import streamlit as st
 
-result = AnalysisResult("Demo", 90, 90, WindowConfig(), [WindowFeatures(0, 90, 45)])
+from setmap.camelot import key_segments
+from setmap.schema import AnalysisResult, WindowConfig, WindowFeatures
+from setmap.ui_components import prepare_roadmap, render_details, render_harmony, render_roadmap
+
+result = AnalysisResult("Demo", 9, 9, WindowConfig(), [])
 result.feature_windows = {
     "bpm": [
-        WindowFeatures(0, 30, 15, bpm=120),
-        WindowFeatures(55, 85, 70, bpm=130),
+        WindowFeatures(0, 4.25, 2.125, bpm=120, raw_bpm=119.6, bpm_confidence=0.8),
+        WindowFeatures(4.25, 9, 6.625, bpm=130),
     ],
-    "key": [WindowFeatures(0, 85, 42.5, camelot="8B")],
-    "energy": [],
-    "danceability": [WindowFeatures(50, 80, 65, danceability=0.93, ai_status="ok")],
+    "key": [
+        WindowFeatures(0, 3, 1.5, camelot="8B", key="C major", key_confidence=0.75),
+        WindowFeatures(3, 5, 4, raw_camelot="9B", raw_key="G major", key_status="ambiguous"),
+        WindowFeatures(5, 9, 7, camelot="9B", key="G major", key_confidence=0.8),
+    ],
+    "energy": [
+        WindowFeatures(0, 2, 1, energy=0.20),
+        WindowFeatures(2, 9, 5.5, energy=0.61, smoothed_energy=0.55),
+    ],
+    "danceability": [
+        WindowFeatures(0, 3, 1.5, danceability=0.33, ai_status="ok"),
+        WindowFeatures(3, 5, 4, danceability=0.1, ai_status="not_run"),
+        WindowFeatures(6, 9, 7.5, danceability=0.93, ai_status="ok"),
+    ],
 }
-selected = select_timestamp(result)
+selected = st.session_state.get("playback_position", 1.75)
+prepared = prepare_roadmap(result.windows, duration_s=9, feature_windows=result.feature_windows)
 render_details(result, selected)
-render_playback(b"test audio bytes", selected)
-render_roadmap(result.windows, selected, duration_s=result.analyzed_duration_s,
-               feature_windows=result.feature_windows)
+render_roadmap(result.windows, selected, duration_s=9,
+               feature_windows=result.feature_windows, prepared=prepared)
+keys = result.feature_windows["key"]
+render_harmony(key_segments(keys, 9), keys, selected, 9, "demo_navigation")
 """
     ).run()
-    assert not app.exception
-    assert app.metric[0].value == "120.0"
 
-    app.slider[0].set_value(60).run()
+    for position, expected, wheel in [
+        (1.75, ["120.0", "8B", "0.20", "0.33"], "8B"),
+        (3.1, ["120.0", "Unknown", "0.61", "Unknown"], "Unknown"),
+        (4.25, ["130.0", "Unknown", "0.61", "Unknown"], "Unknown"),
+        (5.5, ["130.0", "9B", "0.61", "Unknown"], "9B"),
+        (6.0, ["130.0", "9B", "0.61", "0.93"], "9B"),
+        (9.0, ["130.0", "9B", "0.61", "0.93"], "9B"),
+    ]:
+        app.session_state["playback_position"] = position
+        app.run()
+        assert not app.exception
+        assert [metric.value for metric in app.metric] == expected
+        specs = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
+        assert len(specs) == 5
+        for spec in specs[:4]:
+            cursor = spec["layout"]["shapes"][-1]
+            assert cursor["x0"] == cursor["x1"] == position
+        assert specs[4]["layout"]["annotations"][0]["text"] == wheel
+        if position == 3.1:
+            assert any("Not run" in caption.value for caption in app.caption)
+        if position == 5.5:
+            assert any("No model window covers this time" in caption.value for caption in app.caption)
 
-    assert not app.exception
-    assert app.metric[0].value == "130.0"
-    assert app.metric[3].value == "0.93"
-    assert any("center 1:05" in caption.value for caption in app.caption)
-    assert app.get("audio")[0].proto.start_time == 60
-    assert len(app.get("plotly_chart")) == 4
-    for chart in app.get("plotly_chart"):
-        cursor = json.loads(chart.proto.spec)["layout"]["shapes"][0]
-        assert cursor["x0"] == cursor["x1"] == 60
+
+def test_roadmap_updates_prepared_charts_without_rebuilding(monkeypatch):
+    from setmap.event_schema import SetEvent
+    from setmap.ui_components import prepare_roadmap, render_roadmap
+
+    windows = [WindowFeatures(0, 9, 4.5, energy=0.61)]
+    events = (SetEvent("breakdown", 1, 1, 3, 0.75, {}, "Fixture", event_id="event"),)
+    prepared = prepare_roadmap(windows, duration_s=9, events=events)
+
+    def unexpected_rebuild(*args, **kwargs):
+        raise AssertionError("Playback rebuilt the roadmap")
+
+    monkeypatch.setattr("setmap.ui_components.build_roadmap", unexpected_rebuild)
+    monkeypatch.setattr("setmap.ui_components.st.plotly_chart", lambda *args, **kwargs: None)
+    for position, opacity in [(1.25, 0.27), (4.5, 0.13)]:
+        render_roadmap(windows, position, duration_s=9, events=events, prepared=prepared)
+        energy = prepared.figures["energy"]
+        assert energy.layout.shapes[0].opacity == opacity
+        assert energy.layout.shapes[-1].x0 == position
 
 
 def test_header_summary_uses_reliable_observations_and_successful_inferences():

@@ -4,12 +4,12 @@ import csv
 import io
 import json
 from dataclasses import asdict
-from math import ceil
 
 import streamlit as st
 
 from setmap.charts import format_timestamp
 from setmap.event_schema import EventAnalysis, EventConfig, SetEvent
+from setmap.player import request_seek
 
 
 EVENT_LABELS = {
@@ -54,7 +54,7 @@ def jump_to(timestamp_key: str, seconds: float, duration_s: float, event_id: str
     clear_event_selection(timestamp_key)
     if event_id is not None:
         st.session_state[f"{timestamp_key}_event"] = event_id
-    st.session_state[timestamp_key] = min(max(0, ceil(duration_s) - 1), max(0, int(seconds)))
+    request_seek(timestamp_key, min(duration_s, max(0.0, seconds)), absolute=True)
 
 
 def seek_chart_point(

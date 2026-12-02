@@ -18,9 +18,9 @@ from setmap.audio import decode_audio, make_windows, probe_duration
 from setmap.energy import normalize_energy
 from setmap.key_analysis import measure_key, stabilize_keys
 from setmap.tempo import measure_tempo, stabilize_tempo
-from setmap.schema import AnalysisResult, WindowConfig, WindowFeatures
+from setmap.schema import AnalysisResult, MAX_SEGMENT_SECONDS, Segment, WindowConfig, WindowFeatures
 
-PIPELINE_VERSION = "2"
+PIPELINE_VERSION = "3"
 _FEATURE_SETTINGS = {
     "bpm": ("bpm_window_seconds", "bpm_hop_seconds"),
     "key": ("key_window_seconds", "key_hop_seconds"),
@@ -57,8 +57,11 @@ def _validate_config(config: WindowConfig) -> None:
         raise AnalysisError("The minimum BPM must be below the maximum BPM.")
 
 
-def analysis_cache_key(content_hash: str, config: WindowConfig, model_id: str | None) -> str:
-    payload = [content_hash, asdict(config), PIPELINE_VERSION, model_id]
+def analysis_cache_key(
+    content_hash: str, config: WindowConfig, model_id: str | None, *, segment: Segment | None = None,
+) -> str:
+    bounds = (float(segment.start_s), float(segment.end_s)) if segment else None
+    payload = [content_hash, asdict(config), PIPELINE_VERSION, model_id, bounds]
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
@@ -125,8 +128,10 @@ def _legacy_projection(
     return rows
 
 
-def analyze_file(path: Path, config: WindowConfig, use_ai: bool = True) -> AnalysisResult:
-    result, _ = analyze_with_playback(path, config, use_ai)
+def analyze_file(
+    path: Path, config: WindowConfig, use_ai: bool = True, *, segment: Segment | None = None,
+) -> AnalysisResult:
+    result, _ = analyze_with_playback(path, config, use_ai, segment=segment)
     return result
 
 
@@ -136,23 +141,39 @@ def analyze_with_playback(
     use_ai: bool = True,
     *,
     progress: Callable[[int, int], None] | None = None,
+    segment: Segment | None = None,
+    source_duration_s: float | None = None,
+    content_hash: str | None = None,
 ) -> tuple[AnalysisResult, bytes]:
+    """Analyze decoded PCM on a relative grid, then publish recording timestamps."""
     _validate_config(config)
-    with path.open("rb") as source:
-        content_hash = hashlib.file_digest(source, "sha256").hexdigest()
+    if content_hash is None:
+        with path.open("rb") as source:
+            content_hash = hashlib.file_digest(source, "sha256").hexdigest()
     model_id = ai_model.model_identity() if use_ai else None
-    duration = probe_duration(path)
-    audio = decode_audio(path, config.sample_rate, max_duration_seconds=config.max_duration_seconds)
+    duration = source_duration_s if source_duration_s is not None else probe_duration(path)
+    if duration is not None and (not math.isfinite(duration) or duration <= 0):
+        raise AnalysisError("The source duration must be positive and finite.")
+    start = segment.start_s if segment else 0.0
+    limit = segment.duration_s if segment else config.max_duration_seconds
+    if segment is not None:
+        if limit > MAX_SEGMENT_SECONDS + 1e-6:
+            raise AnalysisError("A selected segment cannot exceed 30 minutes.")
+        if duration is not None and segment.end_s > duration + 1e-6:
+            raise AnalysisError("The selected segment extends beyond the recording.")
+    audio = decode_audio(path, config.sample_rate, start_seconds=start, max_duration_seconds=limit)
     analyzed_duration = len(audio) / config.sample_rate
-    windows = make_windows(audio, config.sample_rate, config)
+    window_config = replace(config, max_duration_seconds=limit)
+    windows = make_windows(audio, config.sample_rate, window_config)
     result = AnalysisResult(
         source_name=path.name,
-        duration_s=max(duration or analyzed_duration, analyzed_duration),
+        duration_s=max(duration or 0.0, start + analyzed_duration),
         analyzed_duration_s=analyzed_duration,
         config=config,
         windows=[],
         model_name=ai_model.MODEL_NAME if use_ai else None,
-        cache_key=analysis_cache_key(content_hash, config, model_id),
+        cache_key=analysis_cache_key(content_hash, config, model_id, segment=segment),
+        segment_start_s=start,
     )
     if duration is None:
         result.warnings.append("Source duration is unavailable. The duration shown covers decoded audio.")
@@ -160,7 +181,7 @@ def analyze_with_playback(
     native_windows = {}
     for feature, (window_field, hop_field) in _FEATURE_SETTINGS.items():
         feature_config = replace(
-            config, window_seconds=getattr(config, window_field), hop_seconds=getattr(config, hop_field)
+            window_config, window_seconds=getattr(config, window_field), hop_seconds=getattr(config, hop_field)
         )
         native_windows[feature] = make_windows(audio, config.sample_rate, feature_config)
     total = sum(map(len, native_windows.values()))
@@ -202,6 +223,12 @@ def analyze_with_playback(
     stabilize_keys(result.feature_windows["key"])
     normalize_energy(result.feature_windows["energy"])
     result.windows = _legacy_projection(windows, result.feature_windows)
+    if segment is not None:
+        for records in (result.windows, *result.feature_windows.values()):
+            for row in records:
+                row.start_s = segment.to_absolute(row.start_s)
+                row.center_s = segment.to_absolute(row.center_s)
+                row.end_s = segment.to_absolute(row.end_s)
 
     playback = io.BytesIO()
     sf.write(playback, audio, config.sample_rate, format="WAV", subtype="PCM_16")
@@ -209,7 +236,10 @@ def analyze_with_playback(
 
 
 def analysis_json(result: AnalysisResult, **collections: list[dict]) -> str:
-    return json.dumps({**asdict(result), **collections}, indent=2, allow_nan=False)
+    return json.dumps(
+        {**asdict(result), "segment_end_s": result.segment_end_s, **collections},
+        indent=2, allow_nan=False,
+    )
 
 
 def windows_csv(result: AnalysisResult) -> str:

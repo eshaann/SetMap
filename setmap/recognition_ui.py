@@ -2,7 +2,6 @@
 
 from functools import partial
 from html import escape
-from math import ceil
 
 import plotly.graph_objects as go
 import streamlit as st
@@ -36,9 +35,9 @@ def _clock(seconds: float | None) -> str:
 
 
 def build_track_timeline(
-    segments: list[TrackSegment], duration_s: float, selected_s: float
+    segments: list[TrackSegment], duration_s: float, selected_s: float, *, start_s: float = 0.0
 ) -> go.Figure:
-    figure = _base_figure("Track identification", duration_s, height=135)
+    figure = _base_figure("Track identification", duration_s, height=135, start_s=start_s)
     colors = {"matched": "#345F8D", "unknown": "#475467", "transition": "#7A5B35"}
     hover = [
         [
@@ -87,7 +86,7 @@ def render_recognition_timeline(
     segments: list[TrackSegment],
     duration_s: float,
     selected_s: float,
-    *, timestamp_key: str | None = None,
+    *, timestamp_key: str | None = None, start_s: float = 0.0,
 ) -> None:
     matched = sum(observation.status == "matched" for observation in observations)
     errors = sum(observation.status == "error" for observation in observations)
@@ -103,7 +102,7 @@ def render_recognition_timeline(
         ]]
         on_select = partial(seek_chart_point, chart_key, timestamp_key, duration_s, targets)
     st.plotly_chart(
-        build_track_timeline(segments, duration_s, selected_s), theme=None, key=chart_key,
+        build_track_timeline(segments, duration_s, selected_s, start_s=start_s), theme=None, key=chart_key,
         on_select=on_select, selection_mode="points", use_container_width=True,
         config={"displayModeBar": False, "scrollZoom": False},
     )
@@ -126,11 +125,10 @@ def render_tracklist(
         for index, segment in enumerate(confirmed):
             start, track, artist, count, support = st.columns([1, 3, 2, 1.5, 1.5])
             first = segment.first_detection if segment.first_detection is not None else segment.start_estimate
-            jump_second = min(max(0, ceil(duration_s) - 1), max(0, int(first)))
             start.button(
                 _clock(segment.start_estimate), key=f"track_jump_{index}",
                 help=f"Jump to first detection at {_clock(first)}",
-                on_click=jump_to, args=(timestamp_key, jump_second, duration_s),
+                on_click=jump_to, args=(timestamp_key, first, duration_s),
                 disabled=duration_s <= 1,
             )
             track.text(segment.title or "Recognized track")
