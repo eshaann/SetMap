@@ -93,3 +93,33 @@ def test_cache_identity_tracks_content_configuration_and_model():
     assert key != pipeline.analysis_cache_key("hash", replace(config, hop_seconds=5), "weights1")
     assert key != pipeline.analysis_cache_key("hash", config, "weights2")
     assert key != pipeline.analysis_cache_key("hash", config, None)
+
+
+@requires_ffmpeg
+def test_native_feature_bounds_and_unique_ai_events(demo_wave, monkeypatch):
+    sample_counts = []
+
+    def predictor(samples, sr):
+        sample_counts.append(len(samples))
+        return len(sample_counts) / 10
+
+    monkeypatch.setattr(pipeline.ai_model, "predict_danceability", predictor)
+    config = replace(WindowConfig(), ai_window_seconds=18, ai_hop_seconds=15)
+    result = pipeline.analyze_file(demo_wave, config)
+    native = result.feature_windows
+
+    assert [(row.start_s, row.end_s) for row in native["bpm"]] == [(0, 45)]
+    assert [(row.start_s, row.end_s) for row in native["key"]] == [(0, 45)]
+    assert [row.center_s for row in native["energy"]] == [7.5, 17.5, 27.5, 37.5]
+    assert [(row.start_s, row.end_s, row.center_s) for row in native["danceability"]] == [
+        (0, 18, 9), (15, 33, 24), (30, 45, 37.5),
+    ]
+    assert sample_counts == [18 * 22050, 18 * 22050, 15 * 22050]
+    assert [row.danceability for row in native["danceability"]] == [0.1, 0.2, 0.3]
+    legacy_scores = [row.danceability for row in result.windows if row.ai_status == "ok"]
+    assert len(legacy_scores) == len(set(legacy_scores))
+
+    rows = list(csv.DictReader(io.StringIO(pipeline.feature_windows_csv(result))))
+    assert len(rows) == sum(map(len, native.values()))
+    assert [float(row["center_s"]) for row in rows if row["feature"] == "danceability"] == [9, 24, 37.5]
+    assert json.loads(pipeline.analysis_json(result))["feature_windows"]["danceability"][2]["danceability"] == 0.3

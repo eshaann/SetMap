@@ -16,6 +16,14 @@ def test_default_window_config_is_frozen():
         "min_window_seconds": 10.0,
         "tempo_min_bpm": 70.0,
         "tempo_max_bpm": 200.0,
+        "bpm_window_seconds": 45.0,
+        "bpm_hop_seconds": 15.0,
+        "key_window_seconds": 60.0,
+        "key_hop_seconds": 15.0,
+        "energy_window_seconds": 15.0,
+        "energy_hop_seconds": 10.0,
+        "ai_window_seconds": 30.0,
+        "ai_hop_seconds": 30.0,
     }
     with pytest.raises(FrozenInstanceError):
         config.hop_seconds = 10

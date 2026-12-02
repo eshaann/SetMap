@@ -43,3 +43,9 @@ def test_invalid_model_output_is_an_error(monkeypatch, invalid):
     monkeypatch.setattr(ai_model, "_load_predictor", lambda *_: lambda samples: invalid)
     with pytest.raises(ai_model.ModelInferenceError, match="invalid class activations"):
         ai_model.predict_danceability(np.zeros(16000), 16000)
+
+
+def test_mean_uses_unmodified_danceable_sigmoid_activations():
+    # Sigmoid outputs are independent and need not add to one.
+    activations = np.array([[0.999, 0.950], [0.995, 0.050]])
+    assert ai_model.mean_danceable_score(activations) == pytest.approx(0.997)
