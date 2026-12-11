@@ -11,7 +11,7 @@ import streamlit as st
 
 from setmap.charts import _base_figure, format_timestamp
 from setmap.event_ui import jump_to, seek_chart_point
-from setmap.similarity import Similarity
+from setmap.similarity import WINDOW_S, Similarity
 from setmap.ui_components import window_at_timestamp
 
 
@@ -31,7 +31,7 @@ def rows_csv(rows: list[dict]) -> str:
 def render_chapters(chapters, summary, start_s, end_s, selected, key):
     st.subheader("Set chapters")
     if summary:
-        label = f"Local AI · {summary.model}" if summary.source == "ollama" else "Grounded summary"
+        label = f"Local AI · {summary.model}" if summary.source == "ollama" else "Rule-based summary (no LLM)"
         st.caption(label)
         st.write(summary.text)
         if summary.warning:
@@ -79,8 +79,12 @@ def _observations(result, time_s):
 
 def render_similarity(similarity: Similarity, result, selected, key):
     st.subheader("Musical similarity")
-    st.caption(f"{similarity.model} · Nearby points have similar learned audio representations. "
-               "The projection is fitted to this segment.")
+    st.caption(
+        f"{similarity.model} · Each point represents up to {WINDOW_S:g} seconds of audio. "
+        "Nearby points have similar learned audio characteristics. "
+        "PC1 and PC2 are mathematical dimensions derived from PCA, separate from BPM, energy, and musical key. "
+        "The projection is fitted to this analyzed segment."
+    )
     times = similarity.timestamps
     index = min(bisect_left(times, selected), len(times) - 1)
     if index and selected - times[index - 1] < times[index] - selected:
